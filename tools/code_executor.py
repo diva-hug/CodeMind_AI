@@ -1,8 +1,9 @@
+
 import os
 import subprocess
 import sys
 import tempfile
-
+from pathlib import PurePosixPath, PureWindowsPath
 
 from tools.project_parser import parse_project
 
@@ -12,52 +13,47 @@ TEST_TIMEOUT = 15
 
 
 def _normalize_path(path: str) -> str:
-    """Normalize a project path to forward-slash format."""
+    """Normalize project paths to forward-slash format."""
     return path.replace("\\", "/")
 
 
 def _is_safe_relative_path(path: str) -> bool:
-    """Check that a generated file cannot escape the temporary project."""
-    normalized = os.path.normpath(path)
+    """Reject absolute paths, drive paths and directory traversal."""
 
-    if os.path.isabs(normalized):
+    if not isinstance(path, str) or not path.strip():
         return False
 
-    if normalized == "..":
+    if "\x00" in path:
         return False
 
-    if normalized.startswith(".." + os.sep):
+    normalized = _normalize_path(path.strip())
+
+    posix_path = PurePosixPath(normalized)
+    windows_path = PureWindowsPath(path)
+
+    if posix_path.is_absolute():
+        return False
+
+    if windows_path.is_absolute() or windows_path.drive:
+        return False
+
+    if ".." in posix_path.parts:
+        return False
+
+    if not posix_path.parts:
         return False
 
     return True
 
 
-def _run_python_file(
-    file_path: str,
-    project_dir: str,
-):
-    """Run one Python file inside the generated project."""
-
-    return subprocess.run(
-        [
-            sys.executable,
-            file_path,
-        ],
-        cwd=project_dir,
-        capture_output=True,
-        text=True,
-        timeout=EXECUTION_TIMEOUT,
-    )
-
-
 def _find_entry_point(project_files: dict):
     """
-    Find a practical executable entry point.
+    Find a runnable entry point.
 
     Priority:
     1. package/__main__.py
-    2. root main.py
-    3. root cli.py
+    2. main.py
+    3. cli.py
     4. package/cli.py
     """
 
@@ -66,107 +62,85 @@ def _find_entry_point(project_files: dict):
         for path in project_files
     }
 
-    # =========================================================
-    # 1. package/__main__.py
-    # =========================================================
+    # 1. Package __main__.py
+    package_main_files = sorted(
+        path
+        for path in normalized_files
+        if len(path.split("/")) >= 2
+        and path.endswith("/__main__.py")
+    )
 
-    for file_path in normalized_files:
+    if package_main_files:
+        file_path = package_main_files[0]
 
-        parts = file_path.split("/")
+        package_parts = file_path.split("/")[:-1]
+        module_name = ".".join(package_parts)
 
-        if (
-            len(parts) >= 2
-            and parts[-1] == "__main__.py"
-        ):
+        return {
+            "command": [
+                sys.executable,
+                "-m",
+                module_name,
+            ],
+            "entry_point": file_path,
+        }
 
-            package_name = parts[-2]
-
-            return {
-                "command": [
-                    sys.executable,
-                    "-m",
-                    package_name,
-                ],
-                "interactive": True,
-                "entry_point": file_path,
-            }
-
-    # =========================================================
-    # 2. root main.py
-    # =========================================================
-
+    # 2. Root main.py
     if "main.py" in normalized_files:
-
         return {
             "command": [
                 sys.executable,
                 "main.py",
             ],
-            "interactive": False,
             "entry_point": "main.py",
         }
 
-    # =========================================================
-    # 3. root cli.py
-    # =========================================================
-
+    # 3. Root cli.py
     if "cli.py" in normalized_files:
-
         return {
             "command": [
                 sys.executable,
                 "cli.py",
             ],
-            "interactive": True,
             "entry_point": "cli.py",
         }
 
-    # =========================================================
-    # 4. package/cli.py
-    # =========================================================
+    # 4. Package cli.py
+    package_cli_files = sorted(
+        path
+        for path in normalized_files
+        if path.endswith("/cli.py")
+    )
 
-    for file_path in normalized_files:
+    for file_path in package_cli_files:
 
-        parts = file_path.split("/")
+        package_parts = file_path.split("/")[:-1]
 
-        if (
-            len(parts) >= 2
-            and parts[-1] == "cli.py"
-        ):
+        init_file = (
+            "/".join(package_parts)
+            + "/__init__.py"
+        )
 
-            package_parts = parts[:-1]
+        if init_file in normalized_files:
 
-            package_path = "/".join(
-                package_parts
+            module_name = ".".join(
+                package_parts + ["cli"]
             )
 
-            init_file = (
-                f"{package_path}/__init__.py"
-            )
-
-            if init_file in normalized_files:
-
-                module_name = ".".join(
-                    package_parts + ["cli"]
-                )
-
-                return {
-                    "command": [
-                        sys.executable,
-                        "-m",
-                        module_name,
-                    ],
-                    "interactive": True,
-                    "entry_point": file_path,
-                }
+            return {
+                "command": [
+                    sys.executable,
+                    "-m",
+                    module_name,
+                ],
+                "entry_point": file_path,
+            }
 
     return None
 
 
-def _run_unittest_tests(
-    project_dir: str,
-):
-    """Run unittest discovery if a tests directory exists."""
+def _run_unittest_tests(project_dir: str):
+    """Run unittest discovery when a tests directory exists."""
 
     tests_directory = os.path.join(
         project_dir,
@@ -175,6 +149,20 @@ def _run_unittest_tests(
 
     if not os.path.isdir(tests_directory):
         return None
+
+    # Ensure tests directory is importable.
+    init_file = os.path.join(
+        tests_directory,
+        "__init__.py",
+    )
+
+    if not os.path.exists(init_file):
+        with open(
+            init_file,
+            "w",
+            encoding="utf-8",
+        ) as file:
+            file.write("")
 
     return subprocess.run(
         [
@@ -194,70 +182,97 @@ def _run_unittest_tests(
     )
 
 
+def _failure(error: str, output: str = "") -> dict:
+    """Return a consistent failure result."""
+
+    return {
+        "status": "FAIL",
+        "output": output,
+        "error": error,
+    }
+
+
 def execute_python_project(generated_text: str):
     """
-    Create, validate, execute, and test a generated Python project.
+    Parse, validate, execute and test a generated Python project.
 
-    The generated project must use FILE sections.
+    Expected input format:
+
+        FILE: main.py
+
+        print("Hello")
     """
 
     # =========================================================
-    # 1. PARSE GENERATED PROJECT
+    # 1. VALIDATE INPUT
+    # =========================================================
+
+    if not isinstance(generated_text, str):
+        return _failure(
+            "Generated project must be a string."
+        )
+
+    if not generated_text.strip():
+        return _failure(
+            "Generated project is empty."
+        )
+
+    # =========================================================
+    # 2. PARSE PROJECT
     # =========================================================
 
     try:
-
         project_files = parse_project(
             generated_text
         )
 
     except Exception as exc:
-
-        return {
-            "status": "FAIL",
-            "output": "",
-            "error": (
-                "Project parsing failed: "
-                f"{type(exc).__name__}: {exc}"
-            ),
-        }
+        return _failure(
+            f"Project parsing failed: "
+            f"{type(exc).__name__}: {exc}"
+        )
 
     if not project_files:
-
-        return {
-            "status": "FAIL",
-            "output": "",
-            "error": "No project files found.",
-        }
+        return _failure(
+            "No project files found."
+        )
 
     # =========================================================
-    # 2. CREATE TEMPORARY PROJECT
+    # 3. VALIDATE FILE PATHS
+    # =========================================================
+
+    for file_path in project_files:
+
+        if not _is_safe_relative_path(file_path):
+            return _failure(
+                f"Unsafe file path: {file_path}"
+            )
+
+    # =========================================================
+    # 4. CREATE TEMPORARY PROJECT
     # =========================================================
 
     try:
 
         with tempfile.TemporaryDirectory() as project_dir:
 
-            # =====================================================
-            # 2A. WRITE FILES
-            # =====================================================
+            # -------------------------------------------------
+            # Write generated files
+            # -------------------------------------------------
 
             for file_path, content in project_files.items():
 
-                if not _is_safe_relative_path(
-                    file_path
-                ):
+                if not isinstance(content, str):
+                    return _failure(
+                        f"Invalid content for file: {file_path}"
+                    )
 
-                    return {
-                        "status": "FAIL",
-                        "output": "",
-                        "error": (
-                            f"Unsafe file path: {file_path}"
-                        ),
-                    }
+                normalized = _normalize_path(
+                    file_path
+                )
 
                 safe_path = os.path.normpath(
-                    file_path
+                    normalized
                 )
 
                 full_path = os.path.join(
@@ -265,36 +280,29 @@ def execute_python_project(generated_text: str):
                     safe_path,
                 )
 
-                parent_directory = os.path.dirname(
-                    full_path
+                os.makedirs(
+                    os.path.dirname(full_path),
+                    exist_ok=True,
                 )
-
-                if parent_directory:
-
-                    os.makedirs(
-                        parent_directory,
-                        exist_ok=True,
-                    )
 
                 with open(
                     full_path,
                     "w",
                     encoding="utf-8",
                 ) as file:
-
                     file.write(content)
 
-            # =====================================================
-            # 3. PYTHON SYNTAX VALIDATION
-            # =====================================================
+            # =================================================
+            # 5. PYTHON SYNTAX VALIDATION
+            # =================================================
 
-            for file_path in project_files:
+            for file_path in sorted(project_files):
 
                 normalized = _normalize_path(
                     file_path
                 )
 
-                if not normalized.endswith(".py"):
+                if not normalized.lower().endswith(".py"):
                     continue
 
                 syntax_result = subprocess.run(
@@ -317,64 +325,45 @@ def execute_python_project(generated_text: str):
                         + syntax_result.stderr
                     ).strip()
 
-                    return {
-                        "status": "FAIL",
-                        "output": syntax_output,
-                        "error": (
-                            "Python syntax validation failed "
-                            f"for {normalized}."
-                        ),
-                    }
+                    return _failure(
+                        f"Python syntax validation failed "
+                        f"for {normalized}.",
+                        syntax_output,
+                    )
 
-            # =====================================================
-            # 4. FIND ENTRY POINT
-            # =====================================================
+            # =================================================
+            # 6. FIND ENTRY POINT
+            # =================================================
 
             entry_point = _find_entry_point(
                 project_files
             )
 
             if entry_point is None:
-
-                return {
-                    "status": "FAIL",
-                    "output": "",
-                    "error": (
-                        "No runnable Python entry point found. "
-                        "Expected one of: "
-                        "package/__main__.py, main.py, "
-                        "cli.py, or package/cli.py."
-                    ),
-                }
+                return _failure(
+                    "No runnable entry point found. "
+                    "Expected package/__main__.py, "
+                    "main.py, cli.py or package/cli.py."
+                )
 
             command = entry_point["command"]
-            interactive = entry_point["interactive"]
             entry_file = entry_point["entry_point"]
 
-            # =====================================================
-            # 5. PREPARE CLI INPUT
-            # =====================================================
+            # =================================================
+            # 7. PREPARE CLI INPUT
+            # =================================================
 
             input_data = None
 
-            if interactive:
-
-                # A simple smoke-test input.
-                #
-                # The generated CodeMind calculator CLI is
-                # expected to accept an expression and then exit.
-                #
-                # If the CLI does not need input, the extra input
-                # is harmless for most normal CLI programs.
-
+            if entry_file.endswith("cli.py"):
                 input_data = (
                     "2 + 3\n"
                     "/exit\n"
                 )
 
-            # =====================================================
-            # 6. EXECUTE APPLICATION
-            # =====================================================
+            # =================================================
+            # 8. EXECUTE APPLICATION
+            # =================================================
 
             try:
 
@@ -388,136 +377,114 @@ def execute_python_project(generated_text: str):
                 )
 
             except subprocess.TimeoutExpired:
-
-                return {
-                    "status": "FAIL",
-                    "output": "",
-                    "error": (
-                        "Project execution timed out after "
-                        f"{EXECUTION_TIMEOUT} seconds. "
-                        f"Entry point: {entry_file}"
-                    ),
-                }
+                return _failure(
+                    f"Application timed out after "
+                    f"{EXECUTION_TIMEOUT} seconds. "
+                    f"Entry point: {entry_file}"
+                )
 
             project_output = (
                 result.stdout
                 + result.stderr
             ).strip()
 
-            # =====================================================
-            # 7. APPLICATION EXECUTION FAILURE
-            # =====================================================
-
             if result.returncode != 0:
+                return _failure(
+                    f"Application failed with exit code "
+                    f"{result.returncode}. "
+                    f"Entry point: {entry_file}",
+                    project_output,
+                )
 
-                return {
-                    "status": "FAIL",
-                    "output": project_output,
-                    "error": (
-                        "Project execution failed "
-                        f"with exit code {result.returncode}. "
-                        f"Entry point: {entry_file}"
-                    ),
-                }
+            # =================================================
+            # 9. RUN UNIT TESTS
+            # =================================================
 
-            # =====================================================
-            # 8. RUN AUTOMATED UNIT TESTS
-            # =====================================================
+            try:
 
-            test_result = _run_unittest_tests(
-                project_dir
-            )
+                test_result = _run_unittest_tests(
+                    project_dir
+                )
+
+            except subprocess.TimeoutExpired:
+                return _failure(
+                    f"Unit tests timed out after "
+                    f"{TEST_TIMEOUT} seconds.",
+                    project_output,
+                )
 
             test_output = ""
 
-            if test_result is not None:
+            if test_result is None:
+
+                test_output = (
+                    "UNIT TESTS: NOT RUN\n"
+                    "No tests directory was found."
+                )
+
+            else:
 
                 test_output = (
                     test_result.stdout
                     + test_result.stderr
                 ).strip()
 
-                # =================================================
-                # UNIT TEST FAILURE
-                # =================================================
-
                 if test_result.returncode != 0:
 
-                    return {
-                        "status": "FAIL",
-                        "output": (
+                    return _failure(
+                        "Automated unit tests failed.",
+                        (
                             project_output
-                            + "\n\n"
+                            + "\n\nUNIT TEST OUTPUT:\n"
                             + test_output
                         ).strip(),
-                        "error": (
-                            "Automated unit tests failed.\n"
-                            "The Testing Agent should use the "
-                            "traceback below to identify the "
-                            "actual implementation problem."
-                        ),
-                    }
+                    )
 
-            # =====================================================
-            # 9. BUILD FINAL OUTPUT
-            # =====================================================
+                if not test_output:
+                    test_output = (
+                        "Unit test discovery completed "
+                        "without output."
+                    )
+
+            # =================================================
+            # 10. BUILD FINAL REPORT
+            # =================================================
 
             output_parts = []
 
-            if project_output:
-                output_parts.append(
-                    "APPLICATION OUTPUT:\n"
-                    + project_output
+            output_parts.append(
+                "APPLICATION OUTPUT:\n"
+                + (
+                    project_output
+                    or "No output produced."
                 )
+            )
 
-            if test_output:
-                output_parts.append(
-                    "UNIT TEST OUTPUT:\n"
-                    + test_output
-                )
-
-            combined_output = (
-                "\n\n".join(output_parts)
-            ).strip()
-
-            # =====================================================
-            # 10. SUCCESS
-            # =====================================================
+            output_parts.append(
+                "UNIT TEST OUTPUT:\n"
+                + test_output
+            )
 
             return {
                 "status": "PASS",
-                "output": combined_output,
+                "output": "\n\n".join(output_parts),
                 "error": "",
             }
 
-    # =============================================================
-    # TIMEOUT / PROCESS ERRORS
-    # =============================================================
-
     except subprocess.TimeoutExpired:
-
-        return {
-            "status": "FAIL",
-            "output": "",
-            "error": (
-                "Project execution timed out."
-            ),
-        }
+        return _failure(
+            "Project execution timed out."
+        )
 
     except Exception as exc:
-
-        return {
-            "status": "FAIL",
-            "output": "",
-            "error": (
-                f"{type(exc).__name__}: {exc}"
-            ),
-        }
+        return _failure(
+            f"{type(exc).__name__}: {exc}"
+        )
 
 
-# =================================================================
+# =============================================================
 # STANDALONE TEST
-# =================================================================
+# =============================================================
 
 if __name__ == "__main__":
 
@@ -604,17 +571,9 @@ if __name__ == "__main__":
         test_project
     )
 
-    print(
-        "\n=============================="
-    )
-
-    print(
-        "CODE EXECUTOR RESULT"
-    )
-
-    print(
-        "=============================="
-    )
+    print("\n==============================")
+    print("CODE EXECUTOR RESULT")
+    print("==============================")
 
     print("\nSTATUS:")
     print(result["status"])

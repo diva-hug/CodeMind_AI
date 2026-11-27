@@ -10,9 +10,16 @@ from agents.testing_agent import testing_agent
 from agents.reviewer_agent import reviewer_agent
 
 
-# --------------------------------------------------
-# CodeMind State
-# --------------------------------------------------
+# =========================================================
+# CONFIGURATION
+# =========================================================
+
+MAX_TEST_ATTEMPTS = 3
+
+
+# =========================================================
+# CODEMIND STATE
+# =========================================================
 
 class CodeMindState(TypedDict):
     requirement: str
@@ -24,9 +31,9 @@ class CodeMindState(TypedDict):
     retry_count: int
 
 
-# --------------------------------------------------
-# Manager Node
-# --------------------------------------------------
+# =========================================================
+# MANAGER NODE
+# =========================================================
 
 def manager_node(state: CodeMindState):
 
@@ -39,9 +46,9 @@ def manager_node(state: CodeMindState):
     }
 
 
-# --------------------------------------------------
-# Research Node
-# --------------------------------------------------
+# =========================================================
+# RESEARCH NODE
+# =========================================================
 
 def research_node(state: CodeMindState):
 
@@ -54,9 +61,9 @@ def research_node(state: CodeMindState):
     }
 
 
-# --------------------------------------------------
-# Coding Node
-# --------------------------------------------------
+# =========================================================
+# CODING NODE
+# =========================================================
 
 def coding_node(state: CodeMindState):
 
@@ -71,10 +78,9 @@ def coding_node(state: CodeMindState):
     }
 
 
-
-# --------------------------------------------------
-# Testing Node
-# --------------------------------------------------
+# =========================================================
+# TESTING NODE
+# =========================================================
 
 def testing_node(state: CodeMindState):
 
@@ -82,7 +88,6 @@ def testing_node(state: CodeMindState):
         state["generated_code"]
     )
 
-    # Increase retry count after every testing cycle
     current_retry_count = state["retry_count"]
 
     return {
@@ -91,9 +96,9 @@ def testing_node(state: CodeMindState):
     }
 
 
-# --------------------------------------------------
-# Reviewer Node
-# --------------------------------------------------
+# =========================================================
+# REVIEWER NODE
+# =========================================================
 
 def review_node(state: CodeMindState):
 
@@ -107,30 +112,31 @@ def review_node(state: CodeMindState):
     }
 
 
-# --------------------------------------------------
-# Test Router
-# --------------------------------------------------
+# =========================================================
+# TEST ROUTER
+# =========================================================
 
 def test_router(state: CodeMindState):
 
-    test_result = state["test_result"]
+    test_result = state["test_result"].upper()
+
     retry_count = state["retry_count"]
 
     # Testing passed
-    if "TEST RESULT: PASS" in test_result.upper():
+    if "TEST RESULT: PASS" in test_result:
         return "reviewer"
 
-    # Testing failed, but retry limit reached
-    if retry_count >= 3:
+    # Maximum testing attempts reached
+    if retry_count >= MAX_TEST_ATTEMPTS:
         return "reviewer"
 
-    # Testing failed, retry coding
+    # Testing failed: retry coding
     return "coding"
 
 
-# --------------------------------------------------
-# Build LangGraph
-# --------------------------------------------------
+# =========================================================
+# BUILD LANGGRAPH
+# =========================================================
 
 graph = StateGraph(CodeMindState)
 
@@ -142,9 +148,9 @@ graph.add_node("testing", testing_node)
 graph.add_node("reviewer", review_node)
 
 
-# --------------------------------------------------
-# Main Workflow
-# --------------------------------------------------
+# =========================================================
+# MAIN WORKFLOW
+# =========================================================
 
 graph.add_edge(START, "manager")
 
@@ -155,9 +161,9 @@ graph.add_edge("research", "coding")
 graph.add_edge("coding", "testing")
 
 
-# --------------------------------------------------
-# Conditional Testing Workflow
-# --------------------------------------------------
+# =========================================================
+# CONDITIONAL TESTING WORKFLOW
+# =========================================================
 
 graph.add_conditional_edges(
     "testing",
@@ -172,53 +178,47 @@ graph.add_conditional_edges(
 graph.add_edge("reviewer", END)
 
 
-# --------------------------------------------------
-# Compile Graph
-# --------------------------------------------------
+# =========================================================
+# COMPILE GRAPH
+# =========================================================
 
 app = graph.compile()
 
 
-# --------------------------------------------------
-# Run CodeMind
-# --------------------------------------------------
+# =========================================================
+# RUN CODEMIND
+# =========================================================
 
 if __name__ == "__main__":
 
     requirement = "Create a Python calculator application."
 
-    result = app.invoke(
-        {
-            "requirement": requirement,
-            "manager_plan": "",
-            "research_plan": "",
-            "generated_code": "",
-            "test_result": "",
-            "review_result": "",
-            "retry_count": 0,
-        }
-    )
+    initial_state = {
+        "requirement": requirement,
+        "manager_plan": "",
+        "research_plan": "",
+        "generated_code": "",
+        "test_result": "",
+        "review_result": "",
+        "retry_count": 0,
+    }
 
+    result = app.invoke(initial_state)
 
     print("\n========== MANAGER PLAN ==========\n")
     print(result["manager_plan"])
 
-
     print("\n========== RESEARCH PLAN ==========\n")
     print(result["research_plan"])
-
 
     print("\n========== GENERATED CODE ==========\n")
     print(result["generated_code"])
 
-
     print("\n========== TEST RESULT ==========\n")
     print(result["test_result"])
 
-
     print("\n========== RETRY COUNT ==========\n")
     print(result["retry_count"])
-
 
     print("\n========== REVIEW RESULT ==========\n")
     print(result["review_result"])

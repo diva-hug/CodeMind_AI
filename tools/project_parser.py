@@ -1,87 +1,66 @@
+
 import re
+
+
+FILE_HEADER_PATTERN = re.compile(
+    r"^\s*\*{0,2}\s*FILE:\s*(.+?)\s*\*{0,2}\s*$",
+    re.IGNORECASE
+)
+
+
+def clean_content(content):
+    """Remove Markdown code fences around generated file content."""
+
+    content = content.strip()
+
+    # Remove opening code fence, including optional language label.
+    content = re.sub(
+        r"^```[a-zA-Z0-9_+-]*[ \t]*\n?",
+        "",
+        content
+    )
+
+    # Remove closing code fence.
+    content = re.sub(
+        r"\n?```[ \t]*$",
+        "",
+        content
+    )
+
+    return content.strip()
 
 
 def parse_project(generated_text):
     """
-    Convert Coding Agent FILE sections into a dictionary
-    containing file paths and file contents.
+    Parse generated FILE sections into a dictionary.
 
-    Supports formats such as:
+    Example:
+        FILE: calculator.py
+        def add(a, b):
+            return a + b
 
-    FILE: calculator.py
-
-    <code>
-
-    and:
-
-    **FILE: calculator.py**
-
-    <code>
-
-    and accidental markdown code fences.
+    Returns:
+        {
+            "calculator.py": "def add(a, b):\n    return a + b"
+        }
     """
 
     files = {}
 
-    if not generated_text:
+    if not isinstance(generated_text, str):
         return files
 
-    # ---------------------------------------------------------
-    # Normalize line endings
-    # ---------------------------------------------------------
+    if not generated_text.strip():
+        return files
 
-    generated_text = generated_text.replace(
-        "\r\n",
-        "\n"
-    )
-
-    lines = generated_text.split("\n")
+    generated_text = generated_text.replace("\r\n", "\n")
+    generated_text = generated_text.replace("\r", "\n")
 
     current_file = None
     current_content = []
 
-    # ---------------------------------------------------------
-    # FILE header pattern
-    #
-    # Supports:
-    # FILE: calculator.py
-    # **FILE: calculator.py**
-    # ---------------------------------------------------------
-
-    file_pattern = re.compile(
-        r"^\s*\*{0,2}\s*FILE:\s*(.+?)\s*\*{0,2}\s*$",
-        re.IGNORECASE
-    )
-
-    def clean_content(content):
-        """
-        Remove accidental markdown code fences
-        from generated file content.
-        """
-
-        content = content.strip()
-
-        if content.startswith("```python"):
-            content = content[len("```python"):].lstrip()
-
-        elif content.startswith("```py"):
-            content = content[len("```py"):].lstrip()
-
-        elif content.startswith("```"):
-            content = content[3:].lstrip()
-
-        if content.endswith("```"):
-            content = content[:-3].rstrip()
-
-        return content
-
     def save_current_file():
-        """
-        Save the currently collected file.
-        """
-
-        nonlocal current_file
-        nonlocal current_content
+        nonlocal current_file, current_content
 
         if current_file is None:
             return
@@ -90,82 +69,71 @@ def parse_project(generated_text):
             "\n".join(current_content)
         )
 
-        if current_file.strip():
-            files[current_file.strip()] = content
+        if content:
+            files[current_file] = content
 
-    # ---------------------------------------------------------
-    # Parse every line
-    # ---------------------------------------------------------
+    for line in generated_text.split("\n"):
 
-    for line in lines:
-
-        match = file_pattern.match(line)
+        match = FILE_HEADER_PATTERN.match(line)
 
         if match:
-
-            # Save previous file
             save_current_file()
 
-            current_file = match.group(1).strip()
-
-            # Remove accidental markdown bold markers
-            current_file = current_file.strip("*").strip()
-
+            current_file = match.group(1).strip().strip("*").strip()
             current_content = []
 
-        else:
+            if not current_file:
+                current_file = None
 
-            if current_file is not None:
-                current_content.append(line)
+        elif current_file is not None:
+            current_content.append(line)
 
-    # ---------------------------------------------------------
-    # Save final file
-    # ---------------------------------------------------------
-
+    # Save the final file.
     save_current_file()
 
     return files
 
 
 # =========================================================
-# Standalone Parser Test
+# Parser Tests
 # =========================================================
 
 if __name__ == "__main__":
 
     test_project = """
 **FILE: calculator.py**
-
+```python
 def add(a, b):
     return a + b
+```
 
-
-**FILE: cli.py**
-
+FILE: cli.py
+```python
 from calculator import add
 
 print(add(2, 3))
+```
 
-
-**FILE: gui.py**
-
+FILE: gui.py
 print("GUI")
 """
 
-    project_files = parse_project(
-        test_project
-    )
+    project_files = parse_project(test_project)
 
-    print("\nPROJECT FILES FOUND:")
-    print("====================")
+    print("PROJECT PARSER TEST")
+    print("===================")
 
     for file_path, content in project_files.items():
-
-        print("\nFILE:", file_path)
+        print(f"\nFILE: {file_path}")
         print("CONTENT:")
         print(content)
-        print("-" * 50)
+        print("-" * 40)
 
-    print(
-        f"\nTOTAL FILES: {len(project_files)}"
-    )
+    print(f"\nTOTAL FILES: {len(project_files)}")
+
+    assert len(project_files) == 3
+    assert "def add(a, b):" in project_files["calculator.py"]
+    assert "print(add(2, 3))" in project_files["cli.py"]
+    assert 'print("GUI")' in project_files["gui.py"]
+
+    print("\nALL PARSER TESTS PASSED!")

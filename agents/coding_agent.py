@@ -1,3 +1,4 @@
+
 import os
 import re
 
@@ -7,33 +8,55 @@ from groq import Groq
 
 load_dotenv()
 
-client = Groq(
-    api_key=os.getenv("GROQ_API_KEY")
-)
+
+MODEL_NAME = "openai/gpt-oss-120b"
 
 
 FILE_HEADER_PATTERN = (
-    r"\*{0,2}\s*FILE:\s*([^\n*]+?)\s*\*{0,2}"
+    r"(?m)^\s*\*{0,2}\s*FILE:\s*([^\n*]+?)\s*\*{0,2}\s*$"
 )
+
+
+def get_groq_client():
+    """Create a Groq client after validating the API key."""
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "GROQ_API_KEY is missing. Check your .env file."
+        )
+
+    return Groq(api_key=api_key)
+
+
+def clean_generated_text(text: str) -> str:
+    """Remove Markdown code-fence lines from generated output."""
+
+    if not text:
+        return ""
+
+    return re.sub(
+        r"(?m)^\s*```[a-zA-Z0-9_-]*\s*$",
+        "",
+        text
+    ).strip()
 
 
 def extract_file_from_project(
     project_code: str,
     file_path: str,
 ) -> str:
-    """
-    Extract one file from the generated project.
+    """Extract one file from the generated project."""
 
-    Supports:
-    FILE: calculator.py
-    **FILE: calculator.py**
-    """
+    project_code = clean_generated_text(project_code)
 
     pattern = (
-        rf"\*{{0,2}}\s*FILE:\s*"
-        rf"{re.escape(file_path)}"
+        rf"(?m)^\s*\*{{0,2}}\s*FILE:\s*"
+        rf"{re.escape(file_path.strip())}"
         rf"\s*\*{{0,2}}\s*\n"
-        rf"(.*?)(?=\n\s*\*{{0,2}}\s*FILE:\s*|\Z)"
+        rf"(.*?)"
+        rf"(?=^\s*\*{{0,2}}\s*FILE:\s*|\Z)"
     )
 
     match = re.search(
@@ -48,12 +71,11 @@ def extract_file_from_project(
     return ""
 
 
-def extract_failed_file(
-    test_result: str,
-) -> str:
-    """
-    Find a Python file mentioned in the test result.
-    """
+def extract_failed_file(test_result: str) -> str:
+    """Find a Python file mentioned in the test result."""
+
+    if not test_result:
+        return ""
 
     match = re.search(
         r"([\w./\\-]+\.py)",
@@ -70,14 +92,14 @@ def extract_failed_file(
 def extract_last_file(
     project_code: str,
 ) -> tuple[str, str]:
-    """
-    Extract the last FILE section from the generated project.
-    """
+    """Extract the last FILE section from the generated project."""
+
+    project_code = clean_generated_text(project_code)
 
     matches = list(
         re.finditer(
-            rf"{FILE_HEADER_PATTERN}\s*\n"
-            rf"(.*?)(?=\n\s*\*{{0,2}}\s*FILE:\s*|\Z)",
+            FILE_HEADER_PATTERN
+            + r"\s*\n(.*?)(?=^\s*\*{0,2}\s*FILE:\s*|\Z)",
             project_code,
             re.DOTALL | re.IGNORECASE,
         )
@@ -99,26 +121,27 @@ def merge_file_into_project(
     file_path: str,
     fixed_file: str,
 ) -> str:
-    """
-    Replace one file inside the generated project.
-    """
+    """Replace one file inside the generated project."""
+
+    project_code = clean_generated_text(project_code)
+    fixed_file = clean_generated_text(fixed_file)
 
     pattern = (
-        rf"\*{{0,2}}\s*FILE:\s*"
-        rf"{re.escape(file_path)}"
+        rf"(?m)^\s*\*{{0,2}}\s*FILE:\s*"
+        rf"{re.escape(file_path.strip())}"
         rf"\s*\*{{0,2}}\s*\n"
         rf".*?"
-        rf"(?=\n\s*\*{{0,2}}\s*FILE:\s*|\Z)"
+        rf"(?=^\s*\*{{0,2}}\s*FILE:\s*|\Z)"
     )
 
     replacement = (
         f"FILE: {file_path}\n"
-        f"{fixed_file.strip()}"
+        f"{fixed_file.strip()}\n"
     )
 
     updated_project, count = re.subn(
         pattern,
-        replacement,
+        lambda match: replacement,
         project_code,
         count=1,
         flags=re.DOTALL | re.IGNORECASE,
@@ -126,15 +149,17 @@ def merge_file_into_project(
 
     if count == 0:
 
-        if not project_code.endswith("\n"):
+        if project_code and not project_code.endswith("\n"):
             project_code += "\n"
 
-        project_code += (
-            f"\nFILE: {file_path}\n"
-            f"{fixed_file.strip()}\n"
+        updated_project = (
+            project_code
+            + f"\nFILE: {file_path}\n"
+            + fixed_file.strip()
+            + "\n"
         )
 
-    return updated_project
+    return updated_project.strip()
 
 
 def repair_known_python_issue(
@@ -142,25 +167,16 @@ def repair_known_python_issue(
     file_content: str,
     test_result: str,
 ) -> str:
-    """
-    Apply deterministic repairs for known Python compatibility issues.
-    """
+    """Apply deterministic repairs for known Python issues."""
 
     combined_result = test_result.lower()
-
-    # ---------------------------------------------------------
-    # Python 3.14 compatibility:
-    # ast.Num is not available in this environment.
-    #
-    # ast.Constant is the correct modern representation
-    # for numeric literals.
-    # ---------------------------------------------------------
 
     if (
         file_path.endswith("calculator.py")
         and (
             "ast.num" in combined_result
-            or "module 'ast' has no attribute 'num'" in combined_result
+            or "module 'ast' has no attribute 'num'"
+            in combined_result
         )
     ):
 
@@ -187,6 +203,12 @@ def coding_agent(
     previous_code: str = "",
     test_result: str = "",
 ) -> str:
+
+    # Step 1: Validate input
+    if not research_plan or not research_plan.strip():
+        raise ValueError("Research plan cannot be empty.")
+
+    client = get_groq_client()
 
     # =========================================================
     # FIRST GENERATION
@@ -280,7 +302,7 @@ Return ONLY the three files.
 """
 
         response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
+            model=MODEL_NAME,
             messages=[
                 {
                     "role": "system",
@@ -300,26 +322,29 @@ Return ONLY the three files.
             max_completion_tokens=3000,
         )
 
-        return response.choices[0].message.content
+        result = clean_generated_text(
+            response.choices[0].message.content or ""
+        )
 
+        if not result:
+            raise ValueError(
+                "Coding Agent returned an empty project."
+            )
+
+        return result
 
     # =========================================================
     # RETRY / REPAIR
     # =========================================================
 
-    failed_file = extract_failed_file(
-        test_result
-    )
+    failed_file = extract_failed_file(test_result)
 
     if failed_file:
-
         broken_file = extract_file_from_project(
             previous_code,
             failed_file,
         )
-
     else:
-
         failed_file, broken_file = extract_last_file(
             previous_code,
         )
@@ -329,7 +354,10 @@ Return ONLY the three files.
     # =========================================================
 
     if not failed_file or not broken_file:
-        return previous_code
+        raise ValueError(
+            "Could not identify the file to repair. "
+            "Check the Testing Agent output and FILE headers."
+        )
 
     # =========================================================
     # DETERMINISTIC KNOWN-ISSUE REPAIR
@@ -342,7 +370,6 @@ Return ONLY the three files.
     )
 
     if known_fix:
-
         return merge_file_into_project(
             previous_code,
             failed_file,
@@ -400,7 +427,7 @@ Return ONLY the corrected file.
 """
 
     response = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
+        model=MODEL_NAME,
         messages=[
             {
                 "role": "system",
@@ -420,7 +447,25 @@ Return ONLY the corrected file.
         max_completion_tokens=2500,
     )
 
-    fixed_file = response.choices[0].message.content
+    fixed_file = clean_generated_text(
+        response.choices[0].message.content or ""
+    )
+
+    # Remove an optional FILE header from the repair response
+    fixed_file = re.sub(
+        rf"^\s*\*{{0,2}}\s*FILE:\s*"
+        rf"{re.escape(failed_file)}"
+        rf"\s*\*{{0,2}}\s*\n",
+        "",
+        fixed_file,
+        count=1,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    if not fixed_file:
+        raise ValueError(
+            f"Coding Agent returned an empty repair for {failed_file}."
+        )
 
     return merge_file_into_project(
         previous_code,
